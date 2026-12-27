@@ -53,6 +53,85 @@ def _rects_distance(a: fitz.Rect, b: fitz.Rect) -> float:
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
 
+def _rect_iou(a: fitz.Rect, b: fitz.Rect) -> float:
+    inter = a & b
+    if inter.is_empty:
+        return 0.0
+    i_area = inter.width * inter.height
+    u_area = (a.width * a.height) + (b.width * b.height) - i_area
+    return (i_area / u_area) if u_area > 0 else 0.0
+
+
+def _collect_visual_box_candidates(page: fitz.Page) -> List[fitz.Rect]:
+    """
+    페이지 내 실제 임베디드 이미지 영역(네이버 지도·스캔 영수증)과
+    외곽 테두리 사각형(하이패스/KTX 영수증 박스)을 수집한다.
+    """
+    pr = page.rect
+    cands: List[fitz.Rect] = []
+
+    # 1) 임베디드 이미지 Rect (예: 네이버 지도 캡처, 하이패스 스캔 이미지)
+    try:
+        for img_info in page.get_images(full=True):
+            xref = img_info[0]
+            for r in page.get_image_rects(xref):
+                if r.width >= 60 and r.height >= 50 and r.width <= pr.width * 0.98 and r.height <= pr.height * 0.98:
+                    cands.append(fitz.Rect(r))
+    except Exception:
+        pass
+
+    # 2) 벡터 사각형 테두리 (예: KORAIL 영수증 테두리, 하이패스 격자 셀)
+    try:
+        for dr in page.get_drawings():
+            r = dr.get("rect")
+            if r is None:
+                continue
+            fr = fitz.Rect(r)
+            # 페이지 전체 배경 박스나 너무 얇은 선 제외
+            if 70 <= fr.width <= pr.width * 0.94 and 60 <= fr.height <= pr.height * 0.88:
+                cands.append(fr)
+    except Exception:
+        pass
+
+    # 중복 거의 동일한 Rect 제거
+    dedup: List[fitz.Rect] = []
+    for c in cands:
+        if not any(_rect_iou(c, existing) > 0.92 for existing in dedup):
+            dedup.append(c)
+    return dedup
+
+
+def _snap_rect_to_visual_box(
+    approx_rect: Optional[fitz.Rect],
+    candidates: List[fitz.Rect],
+    min_iou: float = 0.30,
+) -> Optional[fitz.Rect]:
+    """
+    AI가 뽑은 영수증/지도 bbox가 약간 밀리거나 크기가 어긋날 때,
+    페이지 내 실제 이미지/테두리 Rect 중 IoU가 가장 높은 박스에 정확히 스냅한다.
+    """
+    if approx_rect is None or not candidates:
+        return approx_rect
+
+    best_r: Optional[fitz.Rect] = None
+    best_score = min_iou
+    approx_area = max(1.0, approx_rect.width * approx_rect.height)
+
+    for c in candidates:
+        iou = _rect_iou(approx_rect, c)
+        if iou <= min_iou:
+            continue
+        # 크기가 지나치게 다른 외곽 컨테이너(예: 4칸 전체를 묶은 큰 테두리)는 패널티
+        ratio = (c.width * c.height) / approx_area
+        if ratio > 2.6 or ratio < 0.38:
+            continue
+        if iou > best_score:
+            best_score = iou
+            best_r = c
+
+    return best_r if best_r is not None else approx_rect
+
+
 def _snap_rect_to_text(
     page: fitz.Page,
     approx_rect: Optional[fitz.Rect],
@@ -62,27 +141,44 @@ def _snap_rect_to_text(
     """
     텍스트 레이어가 있는 PDF 페이지의 경우 search_terms를 검색해
     실제 인쇄 텍스트 좌표로 정확히 스냅 보정한다.
-    (경량 모델의 bbox가 1~2행 정도 밀려도 실제 인쇄된 숫자/단어 위치에 정확히 맞춘다.)
+    (search_for() 외에 공백/쉼표를 정규화한 words 매칭 폴백도 함께 수행)
     """
     if not search_terms:
         return approx_rect
 
-    # 구체적인 긴 검색어부터 순서대로 시도 (예: "13,900" -> "13900", "팀장 배정원" -> "배정원")
-    best_rect: Optional[fitz.Rect] = None
-    best_dist = float("inf")
+    # 페이지 words 캐시용 (search_for 실패 시 폴백)
+    words_cache: Optional[List[Tuple[float, float, float, float, str]]] = None
 
+    def _norm(s: str) -> str:
+        return "".join(ch for ch in (s or "") if ch.isalnum() or "가" <= ch <= "힣").lower()
+
+    best_rect: Optional[fitz.Rect] = None
     for raw_term in search_terms:
         term = (raw_term or "").strip()
         if len(term) < 2:
             continue
+        hits: List[fitz.Rect] = []
         try:
-            hits = page.search_for(term, quads=False)
+            hits = list(page.search_for(term, quads=False) or [])
         except Exception:
-            continue
+            hits = []
+
+        # search_for 실패 시 words 기반 정규화 매칭 (예: "13,900" vs "13, 900" / 특수 공백)
+        if not hits:
+            nt = _norm(term)
+            if len(nt) >= 2:
+                if words_cache is None:
+                    try:
+                        words_cache = [(w[0], w[1], w[2], w[3], w[4]) for w in (page.get_text("words") or []) if len(w) >= 5]
+                    except Exception:
+                        words_cache = []
+                for x0, y0, x1, y1, wtxt in words_cache:
+                    if nt in _norm(wtxt):
+                        hits.append(fitz.Rect(x0, y0, x1, y1))
+
         if not hits:
             continue
 
-        # 이 검색어로 실제 hit을 찾았으면 approx_rect와 가장 가까운 위치 선택
         term_best: Optional[fitz.Rect] = None
         term_best_dist = float("inf")
         for hit in hits:
@@ -91,15 +187,13 @@ def _snap_rect_to_text(
                 term_best_dist = 0.0
                 break
             d = _rects_distance(hit, approx_rect)
-            # 페이지 전체 범위 내에서 유일하거나 가장 가까운 실제 텍스트 우선 (최대 420pt 허용)
-            if d < term_best_dist and (len(hits) == 1 or d < 420.0):
+            if d < term_best_dist and (len(hits) == 1 or d < 450.0):
                 term_best_dist = d
                 term_best = hit
 
         if term_best is not None:
             best_rect = term_best
-            best_dist = term_best_dist
-            break  # 가장 구체적인 검색어 매칭 성공 시 즉시 확정
+            break
 
     if best_rect is not None:
         return fitz.Rect(
@@ -281,27 +375,33 @@ def _place_mini_tag(
         return fitz.Rect(x, y, x + tag_w, y + tag_h)
 
     candidates = [
-        (target_rect.x0 - tag_w - 1.5, target_rect.y0 + (target_rect.height - tag_h) / 2.0),  # 좌측 바깥 중앙
-        (target_rect.x1 + 1.5, target_rect.y0 + (target_rect.height - tag_h) / 2.0),  # 우측 바깥 중앙
-        (target_rect.x0, target_rect.y0 - tag_h - 1.2),  # 좌상단 바로 위
-        (target_rect.x1 - tag_w, target_rect.y0 - tag_h - 1.2),  # 우상단 바로 위
-        (target_rect.x0, target_rect.y1 + 1.2),  # 좌하단 바로 아래
-        (target_rect.x1 - tag_w, target_rect.y1 + 1.2),  # 우하단 바로 아래
-        (target_rect.x0 + 1.0, target_rect.y0 + 1.0),  # 내부 좌상단 (최후)
+        (target_rect.x0 - tag_w - 3.0, target_rect.y0 + (target_rect.height - tag_h) / 2.0),  # 좌측 바깥 중앙
+        (target_rect.x1 + 3.0, target_rect.y0 + (target_rect.height - tag_h) / 2.0),  # 우측 바깥 중앙
+        (target_rect.x0, target_rect.y0 - tag_h - 3.0),  # 좌상단 바로 위
+        (target_rect.x1 - tag_w, target_rect.y0 - tag_h - 3.0),  # 우상단 바로 위
+        (target_rect.x0, target_rect.y1 + 3.0),  # 좌하단 바로 아래
+        (target_rect.x1 - tag_w, target_rect.y1 + 3.0),  # 우하단 바로 아래
+        (target_rect.x0 - tag_w - 3.0, target_rect.y0 - tag_h - 2.0),  # 좌상단 대각 바깥
+        (target_rect.x1 + 3.0, target_rect.y0 - tag_h - 2.0),  # 우상단 대각 바깥
     ]
+    def _clear(c: fitz.Rect) -> bool:
+        pad = fitz.Rect(c.x0 - 1.5, c.y0 - 1.5, c.x1 + 1.5, c.y1 + 1.5)
+        return not any(pad.intersects(p) for p in placed_labels)
+
     for cx, cy in candidates:
         cand = _clamp(cx, cy)
-        if not any(cand.intersects(p) for p in placed_labels):
+        if _clear(cand):
             return cand
 
-    # 겹칠 경우 위쪽으로 미세 이동
+    # 겹칠 경우 위/아래로 단계적 오프셋 탐색
     base_x = target_rect.x0
-    base_y = target_rect.y0 - tag_h - 2.0
+    base_y = target_rect.y0 - tag_h - 3.0
     for step in range(1, 10):
-        cand = _clamp(base_x + step * (tag_w + 1.5), base_y)
-        if not any(cand.intersects(p) for p in placed_labels):
-            return cand
-    return _clamp(target_rect.x0, target_rect.y0 - tag_h - 1.0)
+        for dx, dy in ((0, -step * (tag_h + 2.5)), (0, step * (tag_h + 2.5)), (step * (tag_w + 2.5), 0), (-step * (tag_w + 2.5), 0)):
+            cand = _clamp(base_x + dx, base_y + dy)
+            if _clear(cand):
+                return cand
+    return _clamp(target_rect.x0, target_rect.y0 - tag_h - 2.0)
 
 
 def _draw_callout_legend_panel(
@@ -429,13 +529,18 @@ def annotate_pdf(pdf_bytes: bytes, findings: List[CheckFinding]) -> bytes:
             footer_top = page_rect.y1 - 24.0
 
             # 0) 페이지 내 모든 박스 좌표 먼저 계산 (서로 가리지 않게 충돌 검사용)
-            # 보조 증빙(linked_items: 지도 캡처/하이패스/KTX 영수증)은 전체 카드 박스(approx_rect)를 유지해
-            # 내부 글자를 가리지 않고 테두리 바깥에 배지를 배치한다.
+            # - 보조 증빙(linked_items: 지도 캡처/하이패스/KTX 영수증)은 페이지 내 실제 이미지/테두리 Rect에 스냅!
+            # - 본문 항목(primary_items)은 텍스트 레이어 좌표에 정밀 스냅!
+            visual_boxes = _collect_visual_box_candidates(page)
+
             linked_items = by_page_linked.get(page_num, [])
             resolved_linked: List[Tuple[CheckFinding, object, int, Optional[fitz.Rect]]] = []
             for finding, la, sub_idx in linked_items:
                 approx_rect = _bbox_to_pdf_rect(la.bbox, page_rect) if la.bbox else None
-                target_rect = approx_rect if approx_rect is not None else _snap_rect_to_text(page, None, la.search_terms)
+                if approx_rect is not None:
+                    target_rect = _snap_rect_to_visual_box(approx_rect, visual_boxes, min_iou=0.25)
+                else:
+                    target_rect = _snap_rect_to_text(page, None, la.search_terms)
                 resolved_linked.append((finding, la, sub_idx, target_rect))
 
             primary_items = by_page_primary.get(page_num, [])
@@ -446,9 +551,9 @@ def annotate_pdf(pdf_bytes: bytes, findings: List[CheckFinding]) -> bytes:
             resolved_primary: List[Tuple[CheckFinding, Optional[fitz.Rect]]] = []
             for finding in draw_order:
                 approx_rect = _bbox_to_pdf_rect(finding.bbox, page_rect) if finding.bbox else None
-                # 큰 영수증/카드 영역(>=120pt × >=100pt)은 내부 단어로 쪼개지 않고 카드 전체를 유지
+                # 큰 영수증/카드 영역(>=120pt × >=100pt)은 내부 단어로 쪼개지 않고 실제 이미지/테두리 박스에 스냅
                 if approx_rect is not None and approx_rect.width >= 120 and approx_rect.height >= 100:
-                    target_rect = approx_rect
+                    target_rect = _snap_rect_to_visual_box(approx_rect, visual_boxes, min_iou=0.25)
                 else:
                     target_rect = _snap_rect_to_text(page, approx_rect, finding.search_terms)
                 resolved_primary.append((finding, target_rect))
