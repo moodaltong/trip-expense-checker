@@ -202,6 +202,70 @@ def _merge_reports(reports: List[ExtractedReport], total_pages: int) -> Extracte
     )
 
 
+def _encode_page_for_gemini(
+    pil_image: Image.Image,
+    max_dim: int = 1600,
+    quality: int = 82,
+) -> bytes:
+    """
+    Gemini Vision 전송 최적화: 긴 변을 max_dim(1600px)으로 제한하고
+    고화질 JPEG(q=82)로 압축해 업로드/추론 시간을 대폭 단축한다.
+    (영수증·지도 가독성은 유지하면서 PNG 대비 약 8~12배 경량화)
+    """
+    img = pil_image.convert("RGB")
+    w, h = img.size
+    longest = max(w, h)
+    if longest > max_dim:
+        scale = max_dim / float(longest)
+        img = img.resize(
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def _is_schema_or_parse_error(exc: Exception) -> bool:
+    """재시도(JSON 폴백)가 의미 있는 스키마/파싱 오류인지 판별 (타임아웃·할당량·인증 오류는 즉시 실패)."""
+    msg = str(exc).lower()
+    fast_fail_keywords = (
+        "timeout",
+        "timed out",
+        "deadline",
+        "quota",
+        "rate limit",
+        "429",
+        "401",
+        "403",
+        "api key",
+        "permission",
+        "unauthenticated",
+        "unavailable",
+        "503",
+    )
+    if any(k in msg for k in fast_fail_keywords):
+        return False
+    return True
+
+
+def _build_thinking_config(types_module, model_name: str):
+    """
+    단순 추출·분류 작업이므로 불필요한 장문 추론(thinking) 시간을 줄이기 위해
+    flash/lite 계열에서 thinking_budget=0을 시도한다.
+    (SDK나 모델이 미지원 시 None 반환)
+    """
+    m = (model_name or "").lower()
+    if not any(k in m for k in ("flash", "lite")):
+        return None
+    if hasattr(types_module, "ThinkingConfig"):
+        try:
+            return types_module.ThinkingConfig(thinking_budget=0)
+        except Exception:
+            return None
+    return None
+
+
 def _extract_batch_with_gemini(
     client,
     batch_pages: List[RenderedPage],
@@ -222,34 +286,54 @@ def _extract_batch_with_gemini(
 
     for p in batch_pages:
         contents.append(f"\n--- [페이지 {p.page_number} / 전체 {total_pages}] ---")
+        jpeg_bytes = _encode_page_for_gemini(p.pil_image)
         contents.append(
-            types.Part.from_bytes(data=p.image_bytes, mime_type="image/png")
+            types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
         )
         # 네이티브 텍스트가 존재하면 보조 힌트로 제공 (단, 좌표와 시각 판독은 이미지 우선)
         if p.native_text and len(p.native_text.strip()) > 10:
             snippet = p.native_text.strip()[:3000]
             contents.append(f"[참고용 페이지 {p.page_number} 텍스트 레이어]\n{snippet}")
 
-    # 1차 시도: Pydantic Structured Output (response_schema)
-    try:
-        config = types.GenerateContentConfig(
+    thinking_cfg = _build_thinking_config(types, model_name)
+
+    def _call_structured(use_thinking_cfg: bool):
+        kwargs = dict(
             system_instruction=EXTRACTION_SYSTEM_PROMPT,
             temperature=0.0,
             response_mime_type="application/json",
             response_schema=ExtractedReport,
         )
-        response = client.models.generate_content(
+        if use_thinking_cfg and thinking_cfg is not None:
+            kwargs["thinking_config"] = thinking_cfg
+        return client.models.generate_content(
             model=model_name,
             contents=contents,
-            config=config,
+            config=types.GenerateContentConfig(**kwargs),
         )
+
+    # 1차 시도: Pydantic Structured Output (response_schema)
+    try:
+        try:
+            response = _call_structured(use_thinking_cfg=True)
+        except Exception as tc_err:
+            # thinking_config 미지원 모델이면 곧바로 thinking_config 없이 1회 실행
+            if thinking_cfg is not None and "thinking" in str(tc_err).lower():
+                response = _call_structured(use_thinking_cfg=False)
+            else:
+                raise
         if response.parsed is not None and isinstance(response.parsed, ExtractedReport):
             report = response.parsed
             report.page_count = total_pages
             return report
         return _parse_extracted_json(response.text, total_pages)
     except Exception as schema_err:
-        # 2차 폴백: 스키마 문자열을 프롬프트에 직접 포함해 JSON 모드로 재시도
+        if not _is_schema_or_parse_error(schema_err):
+            raise RuntimeError(
+                f"Gemini API 추출 실패 (모델: {model_name}): {schema_err}"
+            ) from schema_err
+
+        # 2차 폴백: 스키마/파싱 오류일 때만 JSON 모드로 1회 재시도
         schema_json = json.dumps(ExtractedReport.model_json_schema(), ensure_ascii=False)
         fallback_contents = contents + [
             "\n반드시 아래 JSON Schema에 정확히 부합하는 순수 JSON 객체만 출력하세요:\n"

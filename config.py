@@ -121,7 +121,7 @@ class PolicyConfig:
     gemini_model: str = field(
         default_factory=lambda: os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
     )
-    render_dpi: int = 200
+    render_dpi: int = 150
     effective_date_note: str = "2026.04.13 기준"
 
     def to_dict(self) -> Dict[str, object]:

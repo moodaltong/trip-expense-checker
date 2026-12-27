@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import time
 from dataclasses import dataclass
 from typing import Dict, List
 
@@ -403,8 +404,10 @@ def main() -> None:
             "Gemini 모델",
             options=model_options,
             key="cfg_model_choice",
-            help="기본 권장: gemini-3.8-flash (빠른 멀티모달 추출) / 고난도 추론: gemini-4-hydrogen",
+            help="속도 권장: gemini-3.8-flash (약 10~25초) / 초고속: gemini-3.5-flash-lite  |  주의: gemini-4-hydrogen·carbon 등 추론 모델은 수 분 소요될 수 있습니다.",
         )
+        if model_choice in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"):
+            st.caption("⏱️ 추론 모델 선택됨 — 2단계 추출이 2~5분 걸릴 수 있습니다. 빠른 점검은 `gemini-3.8-flash` 권장!")
         if model_choice == "직접 입력":
             model_name = st.text_input(
                 "모델 ID 직접 입력",
@@ -567,17 +570,19 @@ def main() -> None:
                 with st.status(f"[{f_idx + 1}/{len(uploaded_files)}] {fname} 분석 중...", expanded=True) as status:
                     try:
                         # 1단계: PDF 페이지 렌더링
-                        st.write("1단계: PDF 페이지 고해상도 렌더링 (200 DPI) 및 텍스트 좌표 추출...")
+                        t0 = time.perf_counter()
+                        st.write(f"1단계: PDF 페이지 렌더링 ({policy.render_dpi} DPI) 및 텍스트 좌표 추출...")
                         rendered_pages = render_pdf_pages(pdf_bytes, dpi=policy.render_dpi)
-                        st.write(f"→ 총 {len(rendered_pages)}페이지 렌더링 완료")
+                        st.write(f"→ 총 {len(rendered_pages)}페이지 렌더링 완료 ({time.perf_counter() - t0:.1f}초)")
 
                         # 2단계: AI 항목/좌표 추출
+                        t1 = time.perf_counter()
                         st.write(f"2단계: Gemini Vision ({policy.gemini_model}) 항목·금액·좌표 추출 중...")
                         extracted = extract_with_gemini(
                             rendered_pages, api_key=api_key, model_name=policy.gemini_model
                         )
                         st.write(
-                            f"→ 여비행 {len(extracted.expense_items)}건 / 증빙 {len(extracted.evidence_items)}건 추출 완료"
+                            f"→ 여비행 {len(extracted.expense_items)}건 / 증빙 {len(extracted.evidence_items)}건 추출 완료 ({time.perf_counter() - t1:.1f}초)"
                         )
 
                         # 3단계: 규칙 엔진 검증
