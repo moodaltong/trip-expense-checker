@@ -173,7 +173,13 @@ def _snap_rect_to_text(
                     except Exception:
                         words_cache = []
                 for x0, y0, x1, y1, wtxt in words_cache:
-                    if nt in _norm(wtxt):
+                    nw = _norm(wtxt)
+                    # 숫자 검색어("204")는 정확 일치(또는 "204km") 우선, 일반 문자열은 부분 포함 허용
+                    if nt.isdigit():
+                        digits = "".join(ch for ch in nw if ch.isdigit())
+                        if digits == nt:
+                            hits.append(fitz.Rect(x0, y0, x1, y1))
+                    elif nt in nw:
                         hits.append(fitz.Rect(x0, y0, x1, y1))
 
         if not hits:
@@ -359,7 +365,7 @@ def _find_non_overlapping_pos(
     return None, False
 
 
-ANNOTATOR_VERSION = "v2.4 (visual+text snap)"
+ANNOTATOR_VERSION = "v2.5 (distance_bbox split)"
 
 
 def _place_mini_tag(

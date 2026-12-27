@@ -98,7 +98,10 @@ class ExpenseLineItem(BaseModel):
     seat_class: Optional[str] = Field(None, description="좌석등급(일반실/특실 등)")
     vehicle_or_person: Optional[str] = Field(None, description="사용자/차량 구분 (예: 자차1, 배정원)")
     notes: Optional[str] = Field(None, description="비고")
-    bbox: Optional[BoundingBox] = Field(None, description="해당 행 바운딩박스")
+    bbox: Optional[BoundingBox] = Field(None, description="해당 비용 금액 칸 바운딩박스")
+    distance_bbox: Optional[BoundingBox] = Field(
+        None, description="유류비 항목의 본문 '거리' 숫자 칸(예: 204) 별도 바운딩박스"
+    )
 
 
 class MealDetailEntry(BaseModel):

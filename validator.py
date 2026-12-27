@@ -670,8 +670,15 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
                 body_roundtrip_km = sum(raw_dists)
 
         # 거리 대조: 본문 vs 지도 캡처 (예: 204 vs 208 -> FAIL)
+        # 반드시 '교통비 금액 칸(f_bbox)'이 아니라 '거리 숫자 칸(distance_bbox)'을 사용!
+        # distance_bbox가 없으면 None으로 넘겨 텍스트 스냅이 페이지 내 '204'를 직접 찾게 한다.
+        dist_bbox = next((fi.distance_bbox for fi in fuel_items if fi.distance_bbox is not None), None)
         if body_roundtrip_km is not None and map_roundtrip_km is not None:
             dist_diff = abs(body_roundtrip_km - map_roundtrip_km)
+            dist_terms = [
+                f"{int(round(body_roundtrip_km))}km",
+                str(int(round(body_roundtrip_km))),
+            ]
             if dist_diff > policy.distance_tolerance_km + 1e-6:
                 _add(
                     page=f_page,
@@ -682,11 +689,8 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
                     rule_text=f"본문 거리 = 네이버 지도 추천거리 왕복 (허용오차 ±{_fmt_km(policy.distance_tolerance_km)})",
                     evidence_text=f"{map_calc_desc} (차이 {_fmt_km(dist_diff)})",
                     status="FAIL",
-                    bbox=f_bbox,
-                    search_terms=[
-                        str(int(round(body_roundtrip_km))),
-                        f"{int(round(body_roundtrip_km))}km",
-                    ],
+                    bbox=dist_bbox,
+                    search_terms=dist_terms,
                     linked_annotations=map_links,
                     detail_note=(
                         f"본문 거리({_fmt_km(body_roundtrip_km)})와 지도 왕복거리({_fmt_km(map_roundtrip_km)})가 "
@@ -705,8 +709,8 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
                     rule_text="본문 거리 = 네이버 지도 추천거리 왕복",
                     evidence_text=map_calc_desc + (" (편도/왕복 해석 육안확인)" if map_ambiguous else " 일치"),
                     status="WARN" if map_ambiguous else "PASS",
-                    bbox=f_bbox,
-                    search_terms=[str(int(round(body_roundtrip_km)))],
+                    bbox=dist_bbox,
+                    search_terms=dist_terms,
                     linked_annotations=map_links,
                     priority=60 if not map_ambiguous else 30,
                 )
