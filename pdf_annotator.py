@@ -359,15 +359,20 @@ def _find_non_overlapping_pos(
     return None, False
 
 
+ANNOTATOR_VERSION = "v2.4 (visual+text snap)"
+
+
 def _place_mini_tag(
     target_rect: fitz.Rect,
     tag_w: float,
     tag_h: float,
     page_rect: fitz.Rect,
     placed_labels: List[fitz.Rect],
+    other_boxes: Optional[List[fitz.Rect]] = None,
 ) -> fitz.Rect:
     """밀집 표 셀의 모서리에 숫자/텍스트를 최소화해 붙이는 초소형 번호 배지(#1, #4...)."""
     margin = 2.0
+    avoid_boxes = list(other_boxes or [])
 
     def _clamp(x: float, y: float) -> fitz.Rect:
         x = max(page_rect.x0 + margin, min(page_rect.x1 - tag_w - margin, x))
@@ -375,33 +380,50 @@ def _place_mini_tag(
         return fitz.Rect(x, y, x + tag_w, y + tag_h)
 
     candidates = [
-        (target_rect.x0 - tag_w - 3.0, target_rect.y0 + (target_rect.height - tag_h) / 2.0),  # 좌측 바깥 중앙
+        (target_rect.x0 - tag_w - 3.0, target_rect.y0 + (target_rect.height - tag_h) / 2.0),  # 좌측 바깥 중앙 (세로 적층 표 최적)
         (target_rect.x1 + 3.0, target_rect.y0 + (target_rect.height - tag_h) / 2.0),  # 우측 바깥 중앙
         (target_rect.x0, target_rect.y0 - tag_h - 3.0),  # 좌상단 바로 위
         (target_rect.x1 - tag_w, target_rect.y0 - tag_h - 3.0),  # 우상단 바로 위
         (target_rect.x0, target_rect.y1 + 3.0),  # 좌하단 바로 아래
         (target_rect.x1 - tag_w, target_rect.y1 + 3.0),  # 우하단 바로 아래
-        (target_rect.x0 - tag_w - 3.0, target_rect.y0 - tag_h - 2.0),  # 좌상단 대각 바깥
-        (target_rect.x1 + 3.0, target_rect.y0 - tag_h - 2.0),  # 우상단 대각 바깥
+        (target_rect.x0 - tag_w - 3.0, target_rect.y0 - tag_h - 3.0),  # 좌상단 대각
+        (target_rect.x1 + 3.0, target_rect.y0 - tag_h - 3.0),  # 우상단 대각
     ]
-    def _clear(c: fitz.Rect) -> bool:
-        pad = fitz.Rect(c.x0 - 1.5, c.y0 - 1.5, c.x1 + 1.5, c.y1 + 1.5)
-        return not any(pad.intersects(p) for p in placed_labels)
 
+    def _clear(c: fitz.Rect, check_boxes: bool) -> bool:
+        pad = fitz.Rect(c.x0 - 1.8, c.y0 - 1.8, c.x1 + 1.8, c.y1 + 1.8)
+        if any(pad.intersects(p) for p in placed_labels):
+            return False
+        if check_boxes and any(c.intersects(b) for b in avoid_boxes):
+            return False
+        return True
+
+    # 1순위: 다른 라벨 + 다른 박스 모두 안 겹침
     for cx, cy in candidates:
         cand = _clamp(cx, cy)
-        if _clear(cand):
+        if _clear(cand, check_boxes=True):
             return cand
 
-    # 겹칠 경우 위/아래로 단계적 오프셋 탐색
+    # 2순위: 다른 라벨만이라도 절대 안 겹침
+    for cx, cy in candidates:
+        cand = _clamp(cx, cy)
+        if _clear(cand, check_boxes=False):
+            return cand
+
+    # 3순위: 위/아래/좌/우 단계적 오프셋 탐색 (라벨 간 겹침 0% 보장)
     base_x = target_rect.x0
     base_y = target_rect.y0 - tag_h - 3.0
-    for step in range(1, 10):
-        for dx, dy in ((0, -step * (tag_h + 2.5)), (0, step * (tag_h + 2.5)), (step * (tag_w + 2.5), 0), (-step * (tag_w + 2.5), 0)):
+    for step in range(1, 14):
+        for dx, dy in (
+            (0, -step * (tag_h + 3.0)),
+            (0, step * (tag_h + 3.0)),
+            (step * (tag_w + 3.0), 0),
+            (-step * (tag_w + 3.0), 0),
+        ):
             cand = _clamp(base_x + dx, base_y + dy)
-            if _clear(cand):
+            if _clear(cand, check_boxes=False):
                 return cand
-    return _clamp(target_rect.x0, target_rect.y0 - tag_h - 2.0)
+    return _clamp(target_rect.x0, target_rect.y0 - tag_h - 3.0)
 
 
 def _draw_callout_legend_panel(
@@ -655,7 +677,7 @@ def annotate_pdf(pdf_bytes: bytes, findings: List[CheckFinding]) -> bytes:
                         mini_png, mw, mh = _render_label_pill_png(
                             finding.tag_id, "", color_hex, is_secondary=False, font_size_pt=5.6
                         )
-                        mini_rect = _place_mini_tag(target_rect, mw, mh, page_rect, placed_labels)
+                        mini_rect = _place_mini_tag(target_rect, mw, mh, page_rect, placed_labels, other_b)
                         page.insert_image(mini_rect, stream=mini_png, overlay=True)
                         placed_labels.append(mini_rect)
                         legend_items.append((finding.tag_id, finding.status, lbl_str, color_hex))
@@ -690,6 +712,46 @@ def annotate_pdf(pdf_bytes: bytes, findings: List[CheckFinding]) -> bytes:
         out = io.BytesIO()
         doc.save(out, garbage=3, deflate=True)
         return out.getvalue()
+    finally:
+        doc.close()
+
+
+def inspect_pdf_snap_debug(pdf_bytes: bytes, findings: List[CheckFinding]) -> Dict[str, object]:
+    """디버그용: 페이지별 텍스트/이미지/드로잉 수와 각 항목의 스냅 결과를 반환."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        pages_info = []
+        for idx, page in enumerate(doc):
+            pages_info.append(
+                {
+                    "page": idx + 1,
+                    "rect": [round(page.rect.x0, 1), round(page.rect.y0, 1), round(page.rect.x1, 1), round(page.rect.y1, 1)],
+                    "mediabox": [round(page.mediabox.x0, 1), round(page.mediabox.y0, 1), round(page.mediabox.x1, 1), round(page.mediabox.y1, 1)],
+                    "cropbox": [round(page.cropbox.x0, 1), round(page.cropbox.y0, 1), round(page.cropbox.x1, 1), round(page.cropbox.y1, 1)],
+                    "rotation": page.rotation,
+                    "text_chars": len((page.get_text("text") or "").strip()),
+                    "image_count": len(page.get_images(full=True)),
+                    "visual_box_candidates": len(_collect_visual_box_candidates(page)),
+                }
+            )
+        items_info = []
+        for f in findings:
+            p_num = max(1, min(len(doc), f.page))
+            page = doc[p_num - 1]
+            approx = _bbox_to_pdf_rect(f.bbox, page.rect) if f.bbox else None
+            snapped = _snap_rect_to_text(page, approx, f.search_terms) if f.search_terms else approx
+            items_info.append(
+                {
+                    "tag": f.tag_id,
+                    "page": f.page,
+                    "title": f.title,
+                    "search_terms": f.search_terms,
+                    "text_hit": bool(snapped != approx),
+                    "approx_rect": [round(approx.x0, 1), round(approx.y0, 1), round(approx.x1, 1), round(approx.y1, 1)] if approx else None,
+                    "final_rect": [round(snapped.x0, 1), round(snapped.y0, 1), round(snapped.x1, 1), round(snapped.y1, 1)] if snapped else None,
+                }
+            )
+        return {"version": ANNOTATOR_VERSION, "pages": pages_info, "findings": items_info}
     finally:
         doc.close()
 

@@ -25,7 +25,12 @@ from config import (
 )
 from extractor import extract_with_gemini, render_pdf_pages
 from models import ExtractedReport, ValidationResult
-from pdf_annotator import annotate_pdf, render_pdf_preview_images
+from pdf_annotator import (
+    ANNOTATOR_VERSION,
+    annotate_pdf,
+    inspect_pdf_snap_debug,
+    render_pdf_preview_images,
+)
 from report_generator import generate_summary_report_pdf, merge_report_into_pdf
 from validator import validate_report
 
@@ -339,11 +344,12 @@ def _render_result_view(res: ProcessedFileResult, key_prefix: str) -> None:
     with st.expander("🛠️ 디버그 (추출 데이터 보기)", expanded=False):
         font_info = find_korean_font(prefer_ttf_only=True)
         st.caption(
-            f"감지된 한글 폰트(리포트): `{font_info.source_name}` (`{font_info.regular}`)  |  "
+            f"엔진 버전: `{ANNOTATOR_VERSION}`  |  "
+            f"한글 폰트(리포트): `{font_info.source_name}`  |  "
             f"추출 페이지 수: {res.extracted.page_count}  |  "
             f"영수증/지도 건수: {len(res.extracted.evidence_items)}"
         )
-        dt1, dt2, dt3 = st.tabs(["AI 추출 JSON", "결정론적 계산 근거 JSON", "적용 기준 스냅샷"])
+        dt1, dt2, dt3, dt4 = st.tabs(["AI 추출 JSON", "좌표 스냅 진단", "결정론적 계산 근거 JSON", "적용 기준 스냅샷"])
         with dt1:
             extracted_json = json.dumps(res.extracted.model_dump(), ensure_ascii=False, indent=2)
             st.download_button(
@@ -355,8 +361,10 @@ def _render_result_view(res: ProcessedFileResult, key_prefix: str) -> None:
             )
             st.code(extracted_json, language="json")
         with dt2:
-            st.json(v.calculation_breakdown)
+            st.json(inspect_pdf_snap_debug(res.raw_pdf_bytes, v.findings))
         with dt3:
+            st.json(v.calculation_breakdown)
+        with dt4:
             st.json(v.policy_snapshot)
 
 
