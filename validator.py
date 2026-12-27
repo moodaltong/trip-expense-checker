@@ -279,6 +279,13 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
             dedup_note = " (동행자란 본인 중복 제거)"
 
     if unique_names:
+        comp_terms: List[str] = []
+        if basic.companions_raw and len(basic.companions_raw.strip()) >= 2:
+            comp_terms.append(basic.companions_raw.strip())
+        # 기안자(결재란) 대신 동행자란 이름 우선 매칭
+        for n in reversed(unique_names):
+            if len(n) >= 2:
+                comp_terms.append(n)
         _add(
             page=comp_page,
             category="인원산정",
@@ -289,7 +296,7 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
             evidence_text=f"N = {total_people}명 [{', '.join(unique_names)}]{dedup_note}",
             status="PASS",
             bbox=comp_bbox,
-            search_terms=[n for n in unique_names if len(n) >= 2],
+            search_terms=comp_terms,
             priority=15,
         )
     else:
@@ -363,6 +370,7 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
             evidence_text="필수 기본 항목 모두 기재 확인",
             status="PASS",
             bbox=info_bbox,
+            search_terms=[t for t in [basic.trip_purpose, basic.department, "출장목적"] if t],
             priority=90,
         )
 
@@ -1020,6 +1028,12 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
             )
         elif abs(claimed_rail - ev_rail_sum) <= policy.amount_tolerance_krw:
             verified_by_cat["ktx_rail"] = ev_rail_sum
+            # 본문 표에 합계(33,400) 대신 개별 영수증 금액(16,700)으로 줄바꿈 기재된 경우도 정확히 스냅
+            rail_terms = _short_terms_for_amount(claimed_rail)
+            for re_ev in rail_evidences:
+                for tm in _short_terms_for_amount(re_ev.amount):
+                    if tm not in rail_terms:
+                        rail_terms.append(tm)
             _add(
                 page=r_page,
                 category="철도(KTX)",
@@ -1030,7 +1044,7 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
                 evidence_text=f"영수증 {len(rail_evidences)}건 합계 {_fmt_krw(ev_rail_sum)} 일치",
                 status="PASS",
                 bbox=r_bbox,
-                search_terms=_short_terms_for_amount(claimed_rail),
+                search_terms=rail_terms,
                 linked_annotations=rail_links,
                 claimed_amount=claimed_rail,
                 verified_amount=ev_rail_sum,
@@ -1230,6 +1244,7 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
             "자차 동승 (1대 이동)": "자차 1대분(유류+통행+주차)만 인정 (인원수 중복 청구 불가)",
             "전원 대중교통": f"영수증 매수가 총 인원({total_people}명) 왕복 범위 이내인지 확인",
         }.get(scenario, f"인원({total_people}명) 이내 차량 대수/영수증 매수 확인")
+        tm_terms = [t for t in [basic.transport_modes_raw] if t and len(t.strip()) >= 2]
         _add(
             page=tm_page,
             category="이동조합",
@@ -1240,6 +1255,7 @@ def validate_report(extracted: ExtractedReport, policy: PolicyConfig) -> Validat
             evidence_text=f"총 {total_people}명 / 분류: {scenario}",
             status="PASS" if scenario != "미확인" else "WARN",
             bbox=tm_bbox,
+            search_terms=tm_terms,
             priority=55,
         )
 

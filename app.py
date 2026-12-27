@@ -67,43 +67,74 @@ st.markdown(
         border: 1px solid #E2E8F0;
         text-align: center;
         margin-bottom: 8px;
+        color: #0F172A;
     }
-    .stat-label { font-size: 0.78rem; color: #475569; font-weight: 600; }
+    .stat-label { font-size: 0.78rem; color: #334155; font-weight: 700; }
     .stat-value { font-size: 1.5rem; font-weight: 800; margin-top: 2px; }
+    .finding-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        border-radius: 10px;
+        border: 1px solid #CBD5E1;
+        background-color: #FFFFFF;
+    }
     .finding-table {
         width: 100%;
+        min-width: 780px;
+        table-layout: fixed;
         border-collapse: collapse;
-        font-size: 0.84rem;
+        font-size: 0.85rem;
+        background-color: #FFFFFF;
+        color: #0F172A;
     }
     .finding-table th {
         background-color: #1E293B;
-        color: #FFFFFF;
-        padding: 8px 7px;
+        color: #FFFFFF !important;
+        padding: 10px 9px;
         text-align: left;
-        border: 1px solid #CBD5E1;
+        border-bottom: 1px solid #CBD5E1;
+        border-right: 1px solid #334155;
         font-weight: 700;
+        white-space: nowrap;
     }
+    .finding-table th:last-child { border-right: none; }
     .finding-table td {
-        padding: 7px 7px;
-        border: 1px solid #CBD5E1;
+        padding: 9px 9px;
+        border-bottom: 1px solid #E2E8F0;
+        border-right: 1px solid #E2E8F0;
         vertical-align: middle;
-        line-height: 1.38;
+        line-height: 1.48;
+        word-break: keep-all;
+        overflow-wrap: break-word;
+        background-color: #FFFFFF;
+        color: #0F172A !important;
     }
-    .finding-table tr:nth-child(even) td { background-color: #F8FAFC; }
+    .finding-table td:last-child { border-right: none; }
+    .finding-table tr:last-child td { border-bottom: none; }
+    .finding-table tbody tr:nth-child(even) td {
+        background-color: #F8FAFC;
+        color: #0F172A !important;
+    }
+    .finding-table tbody tr:hover td {
+        background-color: #EFF6FF;
+    }
     .status-chip {
         display: inline-block;
-        padding: 3px 9px;
+        padding: 3px 10px;
         border-radius: 999px;
         font-size: 0.76rem;
         font-weight: 800;
+        white-space: nowrap;
     }
     .cc-box {
         border-radius: 8px;
-        padding: 12px 16px;
+        padding: 13px 16px;
         font-size: 0.88rem;
-        line-height: 1.6;
-        margin-bottom: 12px;
+        line-height: 1.65;
+        margin-bottom: 14px;
+        color: #0F172A !important;
     }
+    .cc-box b { color: #0F172A !important; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -154,30 +185,32 @@ def _render_findings_table(validation: ValidationResult) -> None:
                 page_txt += f"<br><span style='font-size:0.74rem;color:#64748B;'>+{','.join(f'p.{p}' for p in lpages)}</span>"
         rows_html.append(
             f"<tr>"
-            f"<td style='text-align:center;font-weight:800;color:{color};white-space:nowrap;'>{html.escape(f.tag_id)}</td>"
-            f"<td style='text-align:center;white-space:nowrap;'>{page_txt}</td>"
-            f"<td><b>{html.escape(f.category)}</b><br><span style='color:#334155;'>{html.escape(f.title)}</span></td>"
-            f"<td>{html.escape(f.claimed_text)}</td>"
-            f"<td>{html.escape(f.rule_text)}</td>"
-            f"<td>{html.escape(f.evidence_text)}</td>"
+            f"<td style='text-align:center;font-weight:800;color:{color} !important;white-space:nowrap;'>{html.escape(f.tag_id)}</td>"
+            f"<td style='text-align:center;white-space:nowrap;color:#0F172A !important;'>{page_txt}</td>"
+            f"<td><b style='color:#0F172A;'>{html.escape(f.category)}</b><br><span style='color:#475569;font-size:0.81rem;'>{html.escape(f.title)}</span></td>"
+            f"<td style='color:#0F172A;'>{html.escape(f.claimed_text)}</td>"
+            f"<td style='color:#334155;'>{html.escape(f.rule_text)}</td>"
+            f"<td style='color:#0F172A;'>{html.escape(f.evidence_text)}</td>"
             f"<td style='text-align:center;white-space:nowrap;'>"
             f"<span class='status-chip' style='color:{color};background:{bg};border:1px solid {color};'>{html.escape(f.status)}</span>"
             f"</td>"
             f"</tr>"
         )
     table_html = (
+        "<div class='finding-table-wrap'>"
         "<table class='finding-table'>"
         "<thead><tr>"
-        "<th style='width:58px;text-align:center;'>태그</th>"
-        "<th style='width:64px;text-align:center;'>페이지</th>"
-        "<th style='width:140px;'>점검 항목</th>"
-        "<th style='width:180px;'>청구/기재 내용</th>"
-        "<th style='width:200px;'>적용 기준</th>"
-        "<th>백데이터 대조 결과</th>"
-        "<th style='width:78px;text-align:center;'>판정</th>"
+        "<th style='width:54px;text-align:center;'>태그</th>"
+        "<th style='width:62px;text-align:center;'>페이지</th>"
+        "<th style='width:16%;'>점검 항목</th>"
+        "<th style='width:17%;'>청구/기재 내용</th>"
+        "<th style='width:20%;'>적용 기준</th>"
+        "<th style='width:31%;'>백데이터 대조 결과</th>"
+        "<th style='width:76px;text-align:center;'>판정</th>"
         "</tr></thead>"
         f"<tbody>{''.join(rows_html)}</tbody>"
         "</table>"
+        "</div>"
     )
     st.markdown(table_html, unsafe_allow_html=True)
 
@@ -584,6 +617,9 @@ def main() -> None:
                         st.write(
                             f"→ 여비행 {len(extracted.expense_items)}건 / 증빙 {len(extracted.evidence_items)}건 추출 완료 ({time.perf_counter() - t1:.1f}초)"
                         )
+                        for note in extracted.extraction_notes:
+                            if "자동 전환" in note:
+                                st.info(f"ℹ️ {note}")
 
                         # 3단계: 규칙 엔진 검증
                         st.write("3단계: Python 결정론적 규칙 엔진 검증 및 한도 계산...")

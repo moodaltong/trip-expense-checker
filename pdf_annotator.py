@@ -57,15 +57,17 @@ def _snap_rect_to_text(
     page: fitz.Page,
     approx_rect: Optional[fitz.Rect],
     search_terms: List[str],
-    padding: float = 2.0,
+    padding: float = 2.2,
 ) -> Optional[fitz.Rect]:
     """
     텍스트 레이어가 있는 PDF 페이지의 경우 search_terms를 검색해
-    approx_rect(AI 추출 좌표) 근처의 실제 인쇄 텍스트 영역으로 스냅 보정한다.
+    실제 인쇄 텍스트 좌표로 정확히 스냅 보정한다.
+    (경량 모델의 bbox가 1~2행 정도 밀려도 실제 인쇄된 숫자/단어 위치에 정확히 맞춘다.)
     """
     if not search_terms:
         return approx_rect
 
+    # 구체적인 긴 검색어부터 순서대로 시도 (예: "13,900" -> "13900", "팀장 배정원" -> "배정원")
     best_rect: Optional[fitz.Rect] = None
     best_dist = float("inf")
 
@@ -79,50 +81,31 @@ def _snap_rect_to_text(
             continue
         if not hits:
             continue
+
+        # 이 검색어로 실제 hit을 찾았으면 approx_rect와 가장 가까운 위치 선택
+        term_best: Optional[fitz.Rect] = None
+        term_best_dist = float("inf")
         for hit in hits:
             if approx_rect is None:
-                best_rect = hit
-                best_dist = 0.0
+                term_best = hit
+                term_best_dist = 0.0
                 break
-            padded_approx = fitz.Rect(
-                approx_rect.x0 - 25,
-                approx_rect.y0 - 25,
-                approx_rect.x1 + 25,
-                approx_rect.y1 + 25,
-            )
-            if hit.intersects(padded_approx):
-                d = _rects_distance(hit, approx_rect)
-                if d < best_dist:
-                    best_dist = d
-                    best_rect = hit
-            else:
-                d = _rects_distance(hit, approx_rect)
-                # 인접 열 오기입 숫자(예: 교통비 열 옆 거리 '204' 칸)도 정확히 스냅되도록 210pt까지 허용
-                if d < 210.0 and d < best_dist:
-                    best_dist = d
-                    best_rect = hit
-        if best_rect is not None and best_dist <= 30.0:
-            break
+            d = _rects_distance(hit, approx_rect)
+            # 페이지 전체 범위 내에서 유일하거나 가장 가까운 실제 텍스트 우선 (최대 420pt 허용)
+            if d < term_best_dist and (len(hits) == 1 or d < 420.0):
+                term_best_dist = d
+                term_best = hit
+
+        if term_best is not None:
+            best_rect = term_best
+            best_dist = term_best_dist
+            break  # 가장 구체적인 검색어 매칭 성공 시 즉시 확정
 
     if best_rect is not None:
-        if approx_rect is not None and (
-            approx_rect.width > best_rect.width * 3.8
-            or approx_rect.height > best_rect.height * 4.5
-        ):
-            # 숫자 자체가 들어있는 좁은 표 셀을 잘못 묶은 경우(예: 204를 못 잡고 72,920 행 전체)
-            # 숫자 매칭 hit이 확실하고 같은 수평 행이면 hit 쪽으로 보정
-            if abs(((approx_rect.y0 + approx_rect.y1) / 2.0) - ((best_rect.y0 + best_rect.y1) / 2.0)) <= 45.0:
-                return fitz.Rect(
-                    best_rect.x0 - padding,
-                    best_rect.y0 - padding,
-                    best_rect.x1 + padding + 2.0,
-                    best_rect.y1 + padding,
-                )
-            return approx_rect
         return fitz.Rect(
-            best_rect.x0 - padding - 1.0,
+            best_rect.x0 - padding - 0.5,
             best_rect.y0 - padding,
-            best_rect.x1 + padding + 3.0,
+            best_rect.x1 + padding + 2.0,
             best_rect.y1 + padding,
         )
 

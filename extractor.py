@@ -359,13 +359,53 @@ def _extract_batch_with_gemini(
             ) from fallback_err
 
 
+def _is_transient_overload_error(exc: Exception) -> bool:
+    """503 UNAVAILABLE / 429 과부하 등 다른 모델로 자동 전환하면 해결되는 일시 오류인지 판별."""
+    msg = str(exc).lower()
+    keywords = (
+        "503",
+        "unavailable",
+        "high demand",
+        "overloaded",
+        "resource_exhausted",
+        "429",
+        "rate limit",
+        "temporarily",
+    )
+    return any(k in msg for k in keywords)
+
+
+def _build_fallback_chain(primary_model: str) -> List[str]:
+    """선택 모델이 503 과부하일 때 자동으로 시도할 빠른 대체 모델 체인."""
+    candidates = [
+        primary_model,
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+    ]
+    seen = set()
+    chain: List[str] = []
+    for m in candidates:
+        nm = (m or "").strip()
+        if nm and nm not in seen:
+            seen.add(nm)
+            chain.append(nm)
+    return chain
+
+
 def extract_with_gemini(
     rendered_pages: List[RenderedPage],
     api_key: str,
     model_name: str = "gemini-3.8-flash",
     batch_size: int = 10,
 ) -> ExtractedReport:
-    """Gemini Vision API로 렌더링된 PDF 페이지 전체에서 구조화된 데이터 + 좌표 추출."""
+    """
+    Gemini Vision API로 렌더링된 PDF 페이지 전체에서 구조화된 데이터 + 좌표 추출.
+    503 UNAVAILABLE / 429 혼잡 오류 발생 시 1회 짧은 재시도 후 자동으로 대체 모델로 전환한다.
+    """
+    import time
+
     if not api_key or not api_key.strip():
         raise ValueError("Gemini API Key가 입력되지 않았습니다. 좌측 사이드바 또는 .env 파일에 설정해 주세요.")
     if not rendered_pages:
@@ -380,12 +420,39 @@ def extract_with_gemini(
 
     client = genai.Client(api_key=api_key.strip())
     total_pages = len(rendered_pages)
+    model_chain = _build_fallback_chain(model_name)
+    last_err: Optional[Exception] = None
 
-    if total_pages <= batch_size:
-        return _extract_batch_with_gemini(client, rendered_pages, total_pages, model_name)
+    for idx_m, candidate_model in enumerate(model_chain):
+        attempts = 2 if idx_m == 0 else 1
+        for attempt in range(attempts):
+            try:
+                if total_pages <= batch_size:
+                    report = _extract_batch_with_gemini(client, rendered_pages, total_pages, candidate_model)
+                else:
+                    reports: List[ExtractedReport] = []
+                    for start in range(0, total_pages, batch_size):
+                        batch = rendered_pages[start : start + batch_size]
+                        reports.append(_extract_batch_with_gemini(client, batch, total_pages, candidate_model))
+                    report = _merge_reports(reports, total_pages)
 
-    reports: List[ExtractedReport] = []
-    for start in range(0, total_pages, batch_size):
-        batch = rendered_pages[start : start + batch_size]
-        reports.append(_extract_batch_with_gemini(client, batch, total_pages, model_name))
-    return _merge_reports(reports, total_pages)
+                if candidate_model != model_name:
+                    report.extraction_notes.append(
+                        f"선택 모델({model_name}) 일시 혼잡으로 {candidate_model} 자동 전환 추출"
+                    )
+                return report
+            except Exception as exc:
+                last_err = exc
+                if not _is_transient_overload_error(exc):
+                    raise
+                if attempt + 1 < attempts:
+                    time.sleep(1.5)
+                    continue
+                # 다음 대체 모델로 자동 전환
+                break
+
+    raise RuntimeError(
+        f"모든 Gemini 모델이 현재 혼잡(503/429) 상태입니다. 잠시 후 다시 시도해 주세요.\n"
+        f"- 시도 모델: {', '.join(model_chain)}\n"
+        f"- 마지막 오류: {last_err}"
+    ) from last_err
